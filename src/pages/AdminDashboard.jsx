@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { auth, logoutUser, getAllUsers, createUser, saveUserProfile, createSeries, getSeries, updateSeries, deleteSeries, addEpisode, getEpisodes, updateEpisode, deleteEpisode } from '../firebase.js';
+import { auth, logoutUser, getAllUsers, createUser, saveUserProfile, createSeries, getSeries, updateSeries, deleteSeries, addEpisode, getEpisodes, updateEpisode, deleteEpisode, getSegments } from '../firebase.js';
+import { loadEpisodeSegments, fetchTranslationsOnce, buildASS, buildSRT, countUntranslated, safeFileName, downloadBlob, makeZip } from '../exportUtils.js';
 
 const STATUS_OPTIONS = [
   { value: 'pending', label: 'Da tradurre' },
@@ -35,15 +36,46 @@ function parseLinkLines(text, startNum) {
   return out;
 }
 
+// Ricorda tab, filtri e serie aperte (e lo scroll) quando apri un episodio e poi
+// torni indietro: prima la dashboard si ricreava da zero e ripartiva dall'elenco
+// completo senza filtri.
+const UI_KEY = 'adminDashUi';
+function loadUi() {
+  try { return JSON.parse(sessionStorage.getItem(UI_KEY)) || {}; } catch { return {}; }
+}
+
 export default function AdminDashboard({ profile, onOpenEpisode }) {
-  const [tab, setTab] = useState('projects');
+  const saved = useRef(loadUi()).current;
+  const [tab, setTab] = useState(saved.tab || 'projects');
   const [series, setSeries] = useState([]);
   const [users, setUsers] = useState([]);
   const [showNewSeries, setShowNewSeries] = useState(false);
   const [showNewUser, setShowNewUser] = useState(false);
-  const [expandedSeries, setExpandedSeries] = useState({});
-  const [staffFilter, setStaffFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
+  const [expandedSeries, setExpandedSeries] = useState(saved.expanded || {});
+  const [staffFilter, setStaffFilter] = useState(saved.staffFilter || '');
+  const [statusFilter, setStatusFilter] = useState(saved.statusFilter || '');
+  const scrollRestoredRef = useRef(false);
+  const scrollRef = useRef(saved.scroll || 0);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(UI_KEY, JSON.stringify({ tab, expanded: expandedSeries, staffFilter, statusFilter, scroll: window.scrollY }));
+    } catch {}
+  }, [tab, expandedSeries, staffFilter, statusFilter]);
+
+  // Salva lo scroll appena prima di aprire un episodio e lo ripristina al ritorno
+  // (una volta sola, quando le serie sono arrivate e le card sono state disegnate).
+  const openEpisode = (payload) => {
+    try {
+      sessionStorage.setItem(UI_KEY, JSON.stringify({ tab, expanded: expandedSeries, staffFilter, statusFilter, scroll: window.scrollY }));
+    } catch {}
+    onOpenEpisode(payload);
+  };
+  useEffect(() => {
+    if (scrollRestoredRef.current || series.length === 0) return;
+    scrollRestoredRef.current = true;
+    if (scrollRef.current > 0) setTimeout(() => window.scrollTo(0, scrollRef.current), 150);
+  }, [series]);
   const [episodesBySeries, setEpisodesBySeries] = useState({});
   const episodeUnsubsRef = useRef({});
 
@@ -172,7 +204,7 @@ export default function AdminDashboard({ profile, onOpenEpisode }) {
                   expanded={!!expandedSeries[s.id]}
                   onToggle={() => toggleExpand(s.id)}
                   onDelete={() => { if(confirm('Eliminare la serie?')) deleteSeries(s.id); }}
-                  onOpenEpisode={onOpenEpisode}
+                  onOpenEpisode={openEpisode}
                   onUpdate={(data) => updateSeries(s.id, data)}
                 />
               ))}
@@ -294,6 +326,7 @@ function ProgressBar({ translatedCount, totalSegments, progress }) {
 function SeriesCard({ series, users, episodes, expanded, onToggle, onDelete, onOpenEpisode, onUpdate }) {
   const [showAddEp, setShowAddEp] = useState(false);
   const [showBulkAdd, setShowBulkAdd] = useState(false);
+  const [showDownload, setShowDownload] = useState(false);
   const [editEp, setEditEp] = useState(null);
   const [editSeries, setEditSeries] = useState(false);
 
@@ -345,19 +378,130 @@ function SeriesCard({ series, users, episodes, expanded, onToggle, onDelete, onO
             </tbody>
           </table>
           </div>
-          {!series.isFilm && (
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className="btn btn-sm btn-outline" onClick={() => setShowAddEp(true)}>+ Aggiungi episodio</button>
-              <button className="btn btn-sm btn-outline" onClick={() => setShowBulkAdd(true)}>📦 Carica multipli</button>
-            </div>
-          )}
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {!series.isFilm && <button className="btn btn-sm btn-outline" onClick={() => setShowAddEp(true)}>+ Aggiungi episodio</button>}
+            {!series.isFilm && <button className="btn btn-sm btn-outline" onClick={() => setShowBulkAdd(true)}>📦 Carica multipli</button>}
+            {episodes.length > 0 && <button className="btn btn-sm btn-grad" onClick={() => setShowDownload(true)}>⬇️ Scarica sub tradotti</button>}
+          </div>
         </div>
       )}
 
       {showAddEp && <EpisodeModal seriesId={series.id} onClose={() => setShowAddEp(false)} />}
       {editEp && <EpisodeModal seriesId={series.id} episode={editEp} onClose={() => setEditEp(null)} />}
       {editSeries && <EditSeriesModal series={series} users={users} onUpdate={onUpdate} onClose={() => setEditSeries(false)} />}
+      {showDownload && <BulkDownloadModal series={series} episodes={episodes} onClose={() => setShowDownload(false)} />}
       {showBulkAdd && <BulkAddEpisodesModal seriesId={series.id} existingEpisodes={episodes} onClose={() => setShowBulkAdd(false)} />}
+    </div>
+  );
+}
+
+// Scarica in un unico ZIP i sub italiani di piu' episodi (es. tutti quelli pronti
+// per l'encoding), ASS con stili e/o SRT senza stili. Usa la stessa esportazione
+// del pulsante dentro l'editor.
+function BulkDownloadModal({ series, episodes, onClose }) {
+  const sorted = [...episodes].sort((a, b) => (a.number || 0) - (b.number || 0));
+  const ready = sorted.filter(e => e.status === 'check_done');
+  const [which, setWhich] = useState(ready.length > 0 ? 'ready' : 'all');
+  const [wantAss, setWantAss] = useState(true);
+  const [wantSrt, setWantSrt] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState('');
+  const [report, setReport] = useState(null);
+
+  const chosen = which === 'ready' ? ready : sorted;
+  const canGo = !busy && chosen.length > 0 && (wantAss || wantSrt);
+
+  const handleDownload = async () => {
+    setBusy(true); setReport(null);
+    const files = [], failed = [], incomplete = [];
+    let okEps = 0;
+    for (let i = 0; i < chosen.length; i++) {
+      const ep = chosen[i];
+      setProgress(`Preparo episodio ${ep.number} (${i + 1}/${chosen.length})...`);
+      try {
+        const [{ segments, header }, translations] = await Promise.all([
+          loadEpisodeSegments(ep),
+          fetchTranslationsOnce(getSegments, ep.id),
+        ]);
+        const missing = countUntranslated(segments, translations);
+        if (missing > 0) incomplete.push({ number: ep.number, missing });
+        okEps++;
+        const base = `${safeFileName(series.title)}_ep${String(ep.number).padStart(2, '0')}_IT`;
+        if (wantAss) files.push({ name: `${base}.ass`, content: buildASS(segments, translations, header) });
+        if (wantSrt) files.push({ name: `${base}.srt`, content: buildSRT(segments, translations) });
+      } catch (e) {
+        failed.push({ number: ep.number, reason: e.message || String(e) });
+      }
+    }
+    if (files.length > 0) {
+      downloadBlob(makeZip(files), `${safeFileName(series.title)}_sub_IT.zip`);
+    }
+    setReport({ ok: okEps, failed, incomplete });
+    setProgress('');
+    setBusy(false);
+  };
+
+  return (
+    <div className="modal-overlay" onClick={busy ? undefined : onClose}>
+      <div className="modal" onClick={e => e.stopPropagation()}>
+        <div className="modal-title">⬇️ Scarica sub tradotti</div>
+        <p style={{ color: 'var(--text2)', fontSize: 13, marginTop: -8, marginBottom: 16 }}>
+          {series.title}: un unico file ZIP con un sub per episodio, pronti per l'encoding.
+        </p>
+
+        <div className="form-row">
+          <label className="label">Quali episodi</label>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <label className={`checkbox-item ${which === 'ready' ? 'checked' : ''}`}>
+              <input type="radio" name="dlwhich" checked={which === 'ready'} onChange={() => setWhich('ready')} disabled={ready.length === 0} />
+              Solo "Pronto encoding" ({ready.length})
+            </label>
+            <label className={`checkbox-item ${which === 'all' ? 'checked' : ''}`}>
+              <input type="radio" name="dlwhich" checked={which === 'all'} onChange={() => setWhich('all')} />
+              Tutti gli episodi ({sorted.length})
+            </label>
+          </div>
+        </div>
+
+        <div className="form-row">
+          <label className="label">Formato</label>
+          <div className="checkbox-group">
+            <label className={`checkbox-item ${wantAss ? 'checked' : ''}`}>
+              <input type="checkbox" checked={wantAss} onChange={e => setWantAss(e.target.checked)} />
+              .ass con stili
+            </label>
+            <label className={`checkbox-item ${wantSrt ? 'checked' : ''}`}>
+              <input type="checkbox" checked={wantSrt} onChange={e => setWantSrt(e.target.checked)} />
+              .srt senza stili
+            </label>
+          </div>
+        </div>
+
+        {progress && <div style={{ fontSize: 13, color: 'var(--text2)', marginBottom: 12 }}>{progress}</div>}
+
+        {report && (
+          <div style={{ fontSize: 13, marginBottom: 12, lineHeight: 1.6 }}>
+            <div>{report.ok > 0 ? `✅ Scaricati ${report.ok} episodi.` : '⚠️ Nessun file scaricato.'}</div>
+            {report.incomplete.length > 0 && (
+              <div style={{ color: '#ffb800' }}>
+                ⚠️ Con righe non ancora tradotte (restano vuote nel file): {report.incomplete.map(x => `ep ${x.number} (${x.missing})`).join(', ')}
+              </div>
+            )}
+            {report.failed.length > 0 && (
+              <div style={{ color: '#ff6b6b' }}>
+                ❌ Non riusciti: {report.failed.map(x => `ep ${x.number} (${x.reason})`).join(', ')}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="modal-footer">
+          <button className="btn btn-outline" onClick={onClose} disabled={busy}>Chiudi</button>
+          <button className="btn btn-grad" onClick={handleDownload} disabled={!canGo}>
+            {busy ? 'Preparazione...' : `Scarica ZIP (${chosen.length} episodi)`}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
