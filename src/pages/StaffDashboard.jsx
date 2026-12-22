@@ -27,7 +27,10 @@ function progressSummary(isFilm, eps) {
 
 export default function StaffDashboard({ profile, onOpenEpisode }) {
   const [series, setSeries] = useState([]);
-  const [expanded, setExpanded] = useState({});
+  const [expanded, setExpanded] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem('staffDashExpanded')) || {}; } catch { return {}; }
+  });
+  useEffect(() => { try { sessionStorage.setItem('staffDashExpanded', JSON.stringify(expanded)); } catch {} }, [expanded]);
   const [episodes, setEpisodes] = useState({});
   const unsubsRef = useRef({});
 
